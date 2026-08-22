@@ -5,8 +5,9 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { spawn } from 'node:child_process';
 import { XiaoeAdapter, sleep } from './xiaoe-adapter.mjs';
+import { XiaoeExamAdapter } from './xiaoe-exam-adapter.mjs';
 import { readSubmissionPage } from './web-reader.mjs';
-import { checkModelHealth, evaluateSubmission } from './model-provider.mjs';
+import { checkModelHealth, evaluateSubmission, evaluateExamSubmission } from './model-provider.mjs';
 import { evaluationCacheKey, getCachedEvaluation, setCachedEvaluation } from './evaluation-cache.mjs';
 import { classifyFailure, retry } from './recovery.mjs';
 import { loadLocalEnv } from './config.mjs';
@@ -69,13 +70,20 @@ function publicTask(task) {
 
 function validateConfig(body) {
   const url = String(body.xiaoeUrl || '').trim();
-  if (!/^https:\/\/admin\.xiaoe-tech\.com\/t\/exam\/exercise/.test(url)) throw new Error('请输入有效的小鹅通作业后台地址。');
-  if (!url.includes('commit_detail')) throw new Error('第一版请使用“学生作业”提交详情页（commit_detail）地址。');
-  if (!String(body.rubric || '').trim()) throw new Error('请填写批改要求。');
+  const mode = body.mode === 'exam' ? 'exam' : 'exercise';
+  if (mode === 'exam') {
+    if (!/^https:\/\/admin\.xiaoe-tech\.com\/t\/exam\/examination/.test(url)) throw new Error('请输入有效的小鹅通试卷后台地址。');
+    if (!url.includes('examDetail') || !url.includes('reviewList')) throw new Error('试卷批阅请使用“批阅列表”地址（考试详情页中的批阅列表，activePan=reviewList）。');
+  } else {
+    if (!/^https:\/\/admin\.xiaoe-tech\.com\/t\/exam\/exercise/.test(url)) throw new Error('请输入有效的小鹅通作业后台地址。');
+    if (!url.includes('commit_detail')) throw new Error('第一版请使用“学生作业”提交详情页（commit_detail）地址。');
+  }
+  if (!String(body.rubric || '').trim()) throw new Error('请填写批改要求（试卷模式请写明评分档位，如：未作答 0 分、写了但不对 2 分、意思接近但缺失 3 分、整体接近 5 分）。');
   if (!body.autoSubmit) throw new Error('本版本只在明确开启“自动提交点评”后启动，以避免误操作。');
   if (!String(body.model?.apiKey || DEFAULT_MODEL.apiKey).trim()) throw new Error('机构模型服务尚未配置密钥。请由部署管理员配置服务端密钥后再开始，系统不会使用无模型的虚假回退批改。');
   return {
     xiaoeUrl: url,
+    mode,
     rubric: String(body.rubric).trim().slice(0, 12000),
     autoSubmit: true,
     maxStudents: Math.max(1, Math.min(Number(body.maxStudents || 999), 999)),
@@ -236,6 +244,11 @@ app.get('/api/tasks/:id/export', (req, res) => {
 });
 
 async function runTask(task, resuming = false, dryRun = false) {
+  if (task.config.mode === 'exam') return runExamTask(task, resuming, dryRun);
+  return runExerciseTask(task, resuming, dryRun);
+}
+
+async function runExerciseTask(task, resuming = false, dryRun = false) {
   task.status = 'opening_browser'; emit(task, 'opening_browser', { message: '正在启动独立浏览器，请在打开的窗口中扫码登录。' });
   const adapter = await XiaoeAdapter.open(task.config.xiaoeUrl, emit.bind(null, task));
   try {
@@ -284,6 +297,110 @@ async function runTask(task, resuming = false, dryRun = false) {
     else { task.status = 'completed'; task.progress.percent = 100; emit(task, 'completed', { message: '批改完成，未点评人数已归零。' }); }
     persistTask(task);
   } finally { adapter.close(); }
+}
+
+// ---- 试卷批阅（考试）任务 ----
+async function runExamTask(task, resuming = false, dryRun = false) {
+  task.status = 'opening_browser'; emit(task, 'opening_browser', { message: '正在启动独立浏览器，请在打开的窗口中扫码登录。' });
+  const adapter = await XiaoeExamAdapter.open(task.config.xiaoeUrl, emit.bind(null, task));
+  try {
+    task.status = 'waiting_login'; emit(task, 'waiting_login', { message: resuming ? '正在重新连接小鹅通批阅列表。' : '请扫码登录；如出现店铺列表，只需选择考试所在的店铺，系统将自动返回批阅列表。' });
+    const initial = await adapter.waitUntilReady(5 * 60 * 1000);
+    task.assignment = initial.assignment || '当前试卷';
+    const modelHealth = await checkModelHealth(task.config.model);
+    if (!modelHealth.ok) throw new Error(modelHealth.message);
+    task.progress.total = Math.max(task.progress.total, task.progress.completed + (initial.unreviewed ?? 0));
+    task.status = 'running'; emit(task, 'running', { message: `已进入批阅列表，发现 ${initial.unreviewed ?? 0} 份未批阅试卷。` });
+
+    for (let index = 0; index < task.config.maxStudents; index++) {
+      if (task.abort) break;
+      try {
+        const processed = await processOneExam(task, adapter, dryRun);
+        if (!processed) break;
+      } catch (error) {
+        const failure = classifyFailure(error);
+        task.progress.failed++;
+        task.failure = { ...failure, at: new Date().toISOString(), checkpoint: { ...task.checkpoint } };
+        task.status = 'recovery_needed'; task.error = failure.message;
+        emit(task, 'recovery_needed', { message: `任务在${task.checkpoint.phase}阶段暂停：${failure.message}`, failure: task.failure });
+        persistTask(task);
+        return;
+      }
+    }
+    if (task.status === 'paused' && task.checkpoint?.phase === 'dry_run_exam_evaluated') { persistTask(task); return; }
+    const finalState = await adapter.getExamListState().catch(() => null);
+    if (task.abort) { task.status = 'paused'; emit(task, 'paused', { message: '任务已暂停，已完成的试卷批阅均已保存。' }); }
+    else if (finalState?.unreviewed > 0) { task.status = 'partial'; emit(task, 'partial', { message: `本轮已完成，仍有 ${finalState.unreviewed} 份未批阅。` }); }
+    else { task.status = 'completed'; task.progress.percent = 100; emit(task, 'completed', { message: '批阅完成，未批阅数量已归零。' }); }
+    persistTask(task);
+  } finally { adapter.close(); }
+}
+
+async function processOneExam(task, adapter, dryRun = false) {
+  let state = await retry(() => adapter.getAnyState(), retryOptions(task, '读取页面状态'));
+  if (state.kind === 'list') {
+    if (!state.unreviewed) return false;
+    task.checkpoint.phase = 'opening_exam';
+    await retry(() => adapter.openFirstExam(), retryOptions(task, '打开批阅页'));
+    await retry(() => adapter.waitForAppraisePage(30000), retryOptions(task, '等待批阅页加载'));
+    state = await adapter.getAnyState();
+  }
+  if (state.kind !== 'appraise' || !state.student) throw new Error('批阅页尚未完整加载，未执行提交。');
+  task.checkpoint = { lastStudent: state.student, lastAnswerId: state.id, phase: 'evaluating_exam', attempts: 0 };
+  persistTask(task);
+  emit(task, 'reading_submission', { message: `正在读取第 ${task.progress.completed + 1} 份试卷（${state.student}）的 ${state.questions?.length || 0} 道主观题。` });
+  const evaluation = await retry(() => evaluateExamSubmission({ rubric: task.config.rubric, answers: state.questions || [], model: task.config.model }), retryOptions(task, '调用批改模型', 4));
+  const result = {
+    student: state.student, id: state.id, status: evaluation.requiresReview ? 'review' : 'success',
+    grade: evaluation.grade, total: evaluation.total, overall: evaluation.overall,
+    items: evaluation.items.map(item => ({ question: item.question, score: item.score, comment: item.comment, requiresReview: item.requiresReview })),
+    at: new Date().toISOString()
+  };
+  if (dryRun) {
+    task.checkpoint = { lastStudent: state.student, lastAnswerId: state.id, phase: 'dry_run_exam_evaluated', attempts: 0 };
+    emit(task, 'dry_run_evaluated', { message: '恢复验证成功：已读取试卷并生成逐题评分，未提交。', result });
+    persistTask(task);
+    task.status = 'paused';
+    emit(task, 'paused', { message: '恢复验证已完成，未提交任何批阅。' });
+    return false;
+  }
+  task.checkpoint = { ...task.checkpoint, phase: 'filling_exam' };
+  persistTask(task);
+  emit(task, 'evaluated', { message: `共 ${evaluation.total} 分${evaluation.requiresReview ? '（部分题目需复核）' : ''}：已生成逐题评分。`, result });
+  // 填分与评语必须确认都写入成功；任一失败都不提交，交由恢复流程重试。
+  const scores = evaluation.items.map(item => item.score);
+  const comments = evaluation.items.map(item => item.comment);
+  const filledScores = await retry(() => adapter.fillScores(scores), retryOptions(task, '填写打分'));
+  if (!filledScores.ok) throw new Error(filledScores.reason);
+  const filledComments = await retry(() => adapter.fillComments(comments), retryOptions(task, '填写评语'));
+  if (!filledComments.ok) {
+    // 评语编辑器懒加载失败：刷新页面重新填（评分可保留或重填），不重复提交。
+    await adapter.reloadAppraise();
+    await retry(() => adapter.waitForAppraisePage(30000), retryOptions(task, '重载批阅页'));
+    const refillScores = await retry(() => adapter.fillScores(scores), retryOptions(task, '重填打分'));
+    if (!refillScores.ok) throw new Error(refillScores.reason);
+    const refillComments = await retry(() => adapter.fillComments(comments), retryOptions(task, '重填评语'));
+    if (!refillComments.ok) throw new Error(`评语编辑器再次未就绪：${refillComments.reason}`);
+  }
+  task.checkpoint = { ...task.checkpoint, phase: 'submitting_exam' };
+  persistTask(task);
+  // submitExam 不会重复点击；提交未确认时抛错交由恢复从列表对账。
+  await adapter.submitExam();
+  commitExamResult(task, result);
+  return true;
+}
+
+function commitExamResult(task, result) {
+  if (task.results.some(item => item.id && item.id === result.id)) { task.pendingResult = null; return; }
+  task.progress.succeeded++;
+  if (result.status === 'review') task.progress.review++;
+  task.results.unshift(result); task.results = task.results.slice(0, 300);
+  task.progress.completed++;
+  task.progress.percent = task.progress.total ? Math.min(100, Math.round(task.progress.completed / task.progress.total * 100)) : 100;
+  task.pendingResult = null;
+  task.checkpoint = { lastStudent: result.student, lastAnswerId: result.id, phase: 'submitted_exam', attempts: 0 };
+  emit(task, 'submitted', { message: `试卷批阅已提交（共 ${result.total} 分）。`, result }); emit(task, 'progress');
+  persistTask(task);
 }
 
 function recordDeferredStudent(task, failure) {

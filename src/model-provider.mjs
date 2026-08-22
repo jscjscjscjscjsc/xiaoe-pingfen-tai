@@ -1,6 +1,74 @@
 const schemaHint = `只返回 JSON，不要 Markdown，不要解释。格式：
 {"grade":"优秀|良好|合格|需复核","issues":[{"question":"题号或知识点","problem":"具体可验证的问题","suggestion":"简短修改建议"}],"comment":"给学生的自然中文评语，40-120字，不要AI口吻","requiresReview":false}`;
 
+const examSchemaHint = `只返回 JSON，不要 Markdown，不要解释。格式：
+{"answers":[{"question":1,"score":5,"comment":"给该题的一句中文评语，10-40字","requiresReview":false}],"overall":"给整份试卷的总评，30-80字"}`;
+
+// 试卷批阅：老师给出评分档位（rubric），模型逐题给分并写简短评语。
+export async function evaluateExamSubmission({ rubric, answers, model }) {
+  const list = Array.isArray(answers) ? answers.slice(0, 8) : [];
+  if (!model.baseUrl || !model.apiKey || !model.model) return examFallback(list);
+  const items = list.map((item, i) => `第${i + 1}题：\n题目要求：${item.question || ''}\n学生回答：${item.answer || '（未作答）'}\n参考答案：${item.reference || '（无）'}`).join('\n\n');
+  const prompt = [
+    '你是严格、公平的课程助教。对每一道主观问答题独立评分：严格按老师给出的评分档位打分，不得另立标准。',
+    `评分档位（老师批改要求）：\n${rubric}`,
+    `学生答卷（共 ${list.length} 题，每题满分 5 分）：\n${items || '未读取到题目'}`,
+    '评分规则：未作答给 0 分并写明“未作答”；回答含“图片/音频，未提取到文字”且无法核验内容时，将该题 requiresReview 置为 true 并给保守分，不要编造学生写了什么；评分必须是 0-5 的整数。',
+    '评语要简短、具体、像老师写给学生的语气，避免“AI 口吻”和空话。',
+    examSchemaHint
+  ].join('\n\n');
+  const endpoint = chatCompletionsEndpoint(model.baseUrl);
+  let response = await fetch(endpoint, {
+    method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${model.apiKey}` },
+    body: JSON.stringify({ model: model.model, temperature: Math.max(0, Math.min(Number(model.temperature ?? 0.2), 1)), max_tokens: 1200, response_format: { type: 'json_object' }, messages: [{ role: 'user', content: prompt }] }), signal: AbortSignal.timeout(60000)
+  });
+  if (!response.ok) {
+    const body = (await response.text()).slice(0, 500);
+    throw new Error(`模型服务不可用（HTTP ${response.status}）：${providerMessage(body)}`);
+  }
+  const data = await response.json();
+  let parsed;
+  try { parsed = JSON.parse(data.choices?.[0]?.message?.content || '{}'); } catch { throw new Error('模型没有返回有效 JSON，任务已停止。'); }
+  return normalizeExam(parsed, list);
+}
+
+export function normalizeExam(value, questions = []) {
+  const list = Array.isArray(value?.answers) ? value.answers : [];
+  const items = questions.map((q, i) => {
+    const raw = list.find(item => Number(item?.question) === i + 1) || list[i] || {};
+    const score = Number.isFinite(Number(raw.score)) ? Math.max(0, Math.min(5, Math.round(Number(raw.score)))) : 0;
+    const answer = String(q.answer || '');
+    const requiresReview = Boolean(raw.requiresReview) || /图片\/音频|未提取到文字/.test(answer) || /需核验/.test(answer);
+    let comment = String(raw.comment || '').replace(/\s+/g, ' ').trim();
+    if (!comment) comment = score > 0 ? '该题已按评分档位给分，请对照参考答案查漏补缺。' : '未作答，请复习巩固相关内容。';
+    return { question: i + 1, score, comment: comment.slice(0, 120), requiresReview, reference: String(q.reference || '').slice(0, 2000) };
+  });
+  const total = items.reduce((sum, item) => sum + item.score, 0);
+  const overall = String(value?.overall || '').replace(/\s+/g, ' ').trim();
+  return {
+    grade: items.some(item => item.requiresReview) ? '需复核' : (total >= questions.length * 5 * 0.8 ? '优秀' : total >= questions.length * 5 * 0.5 ? '良好' : '合格'),
+    overall: overall ? overall.slice(0, 160) : items.some(item => item.requiresReview) ? '部分题目内容无法核验，请人工复核。' : '已按批改要求完成逐题评分。',
+    items,
+    total,
+    requiresReview: items.some(item => item.requiresReview)
+  };
+}
+
+function examFallback(questions) {
+  const items = questions.map((q, i) => {
+    const answer = String(q.answer || '');
+    const requiresReview = /图片\/音频|未提取到文字/.test(answer);
+    return {
+      question: i + 1,
+      score: requiresReview ? 2 : (answer === '（未作答）' ? 0 : 3),
+      comment: requiresReview ? '作答含图片或音频，当前无法核验内容，请人工复核。' : (answer === '（未作答）' ? '未作答，请复习巩固相关内容。' : '已按评分档位给出保守分，请结合参考答案复核。'),
+      requiresReview,
+      reference: String(q.reference || '').slice(0, 2000)
+    };
+  });
+  return normalizeExam({ answers: items.map(item => ({ question: item.question, score: item.score, comment: item.comment, requiresReview: item.requiresReview })) }, questions);
+}
+
 export async function evaluateSubmission({ rubric, submission, web, model }) {
   const imageUrls = Array.isArray(submission.imageUrls) ? submission.imageUrls.filter(url => /^https?:\/\//i.test(url)).slice(0, 4) : [];
   if (!model.baseUrl || !model.apiKey || !model.model) return fallback(web, imageUrls.length);

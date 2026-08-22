@@ -36,7 +36,7 @@ $('#task-form').addEventListener('submit', async event => {
   // Edge, and the in-app browser. The extension remains optional and is not
   // allowed to strand a task in waiting_extension.
   const execution = 'server';
-  const payload = { xiaoeUrl: f.get('xiaoeUrl'), rubric: f.get('rubric'), autoSubmit: f.get('autoSubmit') === 'on', maxStudents: Number(f.get('maxStudents')), execution, model: { baseUrl: f.get('baseUrl'), model: f.get('model'), temperature: Number(f.get('temperature')) } };
+  const payload = { xiaoeUrl: f.get('xiaoeUrl'), rubric: f.get('rubric'), autoSubmit: f.get('autoSubmit') === 'on', maxStudents: Number(f.get('maxStudents')), execution, mode: f.get('mode'), model: { baseUrl: f.get('baseUrl'), model: f.get('model'), temperature: Number(f.get('temperature')) } };
   $('#form-error').textContent = '';
   try {
     const response = await fetch('/api/tasks', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
@@ -45,6 +45,24 @@ $('#task-form').addEventListener('submit', async event => {
     showTask(data);
   } catch (error) { $('#form-error').textContent = error.message; }
 });
+
+// 作业/试卷模式切换：更新地址、批改要求与授权文案的示例。
+document.querySelectorAll('input[name="mode"]').forEach(radio => radio.addEventListener('change', () => {
+  const exam = document.querySelector('input[name="mode"]:checked')?.value === 'exam';
+  const urlInput = document.querySelector('input[name="xiaoeUrl"]');
+  const rubric = document.querySelector('textarea[name="rubric"]');
+  urlInput.placeholder = exam
+    ? 'https://admin.xiaoe-tech.com/t/exam/examination#/examIndex/examDetail?resource_id=...&activePan=reviewList&tab_type=1&audit_flag=1'
+    : 'https://admin.xiaoe-tech.com/t/exam/exercise#/exercise/commit_detail?...';
+  rubric.placeholder = exam
+    ? '例如：评分档位——未作答 0 分；写了但完全不对 2 分；意思差不多但要点缺失 3 分；整体意思接近 5 分。每道问答题满分 5 分，评语简短具体。'
+    : '例如：这是 Linux 运维作业。重点核对命令是否正确、配置是否完整、是否有验证结果。按优秀、良好、合格评价；发现错误请指出具体题号或步骤。评语控制在 80 字内。';
+  $('#url-label').childNodes[0].textContent = exam ? '小鹅通试卷批阅列表地址' : '小鹅通作业地址';
+  $('#consent-text').textContent = exam ? '我确认已获得试卷批改权限，并授权系统自动提交评分与评语。' : '我确认已获得作业批改权限，并授权系统自动提交文字点评。';
+  $('#advanced-tip').textContent = exam
+    ? '机构版本的密钥只保存在服务端。试卷模式会逐题读取学生回答、生成评分与评语并自动填写提交；无法核验内容的作答（如图片/音频）会标记为需复核。'
+    : '机构版本的密钥只保存在服务端，老师界面不会显示。图片作业需要支持视觉输入的模型；纯文本模型会如实提示补交文字材料。';
+}));
 $('#pause').addEventListener('click', async () => { if (activeTask) await fetch(`/api/tasks/${activeTask.id}/pause`, { method: 'POST' }); });
 $('#recover').addEventListener('click', async () => {
   if (!activeTask) return;
@@ -72,7 +90,7 @@ function render(task) {
   $('#task-message').textContent = latest?.message || statusText(task.status);
   $('#percent').textContent = `${p.percent || 0}%`; $('#bar').style.width = `${p.percent || 0}%`;
   $('#total').textContent = p.total; $('#done').textContent = p.completed; $('#success').textContent = p.succeeded; $('#review').textContent = p.review;
-  $('#progress-label').textContent = p.total ? `${p.completed} / ${p.total} 位学生已处理` : statusText(task.status);
+  $('#progress-label').textContent = p.total ? `${p.completed} / ${p.total} ${task.config?.mode === 'exam' ? '份试卷' : '位学生'}已处理` : statusText(task.status);
   const pill = $('#status-pill'); pill.textContent = statusText(task.status); pill.className = `status-pill ${task.status}`;
   $('#pause').disabled = ['completed', 'failed', 'paused', 'partial'].includes(task.status); $('#pause').title = $('#pause').disabled ? '任务已结束' : '暂停任务';
   const recovery = $('#recovery-panel');
@@ -82,7 +100,12 @@ function render(task) {
   $('#results').innerHTML = task.results.length ? task.results.map(resultCard).join('') : '<div class="empty">任务启动后，这里会显示每位学生的等级、问题与已提交的点评。</div>';
   $('#events').innerHTML = task.events.slice(0, 18).map(e => `<div class="event"><time>${new Date(e.at).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit', second: '2-digit' })}</time><p>${escapeHtml(e.message || eventText(e.event))}</p></div>`).join('');
 }
-function resultCard(r) { const issues = r.issues?.length ? r.issues.map(i => `<li><b>${escapeHtml(i.question)}</b>${escapeHtml(i.problem)}${i.suggestion ? ` <em>建议：${escapeHtml(i.suggestion)}</em>` : ''}</li>`).join('') : '<li class="ok">未发现需单独指出的明显问题。</li>'; const status = r.status === 'deferred' ? '待重试，未提交' : r.status === 'failed' ? '提交失败' : r.status === 'review' ? '已提交，建议复核' : '已提交'; return `<article class="result ${r.status}"><div class="avatar">${escapeHtml((r.student || '?').slice(0, 1))}</div><div class="result-main"><div class="result-head"><strong>${escapeHtml(r.student || '学生')}</strong><span class="grade ${escapeHtml(r.grade)}">${escapeHtml(r.grade)}</span><span class="result-status">${status}</span></div><p class="comment">${escapeHtml(r.comment)}</p><ul>${issues}</ul></div></article>`; }
+function resultCard(r) {
+  const issues = r.issues?.length ? r.issues.map(i => `<li><b>${escapeHtml(i.question)}</b>${escapeHtml(i.problem)}${i.suggestion ? ` <em>建议：${escapeHtml(i.suggestion)}</em>` : ''}</li>`).join('') : '<li class="ok">未发现需单独指出的明显问题。</li>';
+  const status = r.status === 'deferred' ? '待重试，未提交' : r.status === 'failed' ? '提交失败' : r.status === 'review' ? '已提交，建议复核' : '已提交';
+  const items = Array.isArray(r.items) ? `<div class="exam-items">${r.items.map(item => `<span class="exam-item ${item.requiresReview ? 'review' : ''}">第${item.question}题 ${item.score}分 · ${escapeHtml(item.comment)}</span>`).join('')}</div>${r.total !== undefined ? `<p class="comment"><b>主观题合计 ${r.total} 分。</b>${escapeHtml(r.overall || '')}</p>` : ''}` : `<p class="comment">${escapeHtml(r.comment)}</p><ul>${issues}</ul>`;
+  return `<article class="result ${r.status}"><div class="avatar">${escapeHtml((r.student || '?').slice(0, 1))}</div><div class="result-main"><div class="result-head"><strong>${escapeHtml(r.student || '学生')}</strong><span class="grade ${escapeHtml(r.grade)}">${escapeHtml(r.grade)}</span><span class="result-status">${status}</span></div>${items}</div></article>`;
+}
 function statusText(s) { return ({ queued: '等待执行', opening_browser: '正在打开浏览器', waiting_login: '等待扫码或选店铺', running: '自动批改中', recovering: '正在恢复任务', recovery_needed: '等待恢复', paused: '已暂停', partial: '部分完成', completed: '批改完成', failed: '任务失败' })[s] || '处理中'; }
 function eventText(e) { return ({ progress: '进度已更新', created: '任务已创建' })[e] || '任务状态已更新'; }
 function escapeHtml(s) { return String(s || '').replace(/[&<>"']/g, c => ({ '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;' }[c])); }
