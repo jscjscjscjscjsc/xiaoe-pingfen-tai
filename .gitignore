@@ -19,3 +19,4 @@ outputs/
 *.png
 dist/*.log
 dist/latest-url.txt
+.probe/

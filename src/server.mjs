@@ -70,10 +70,13 @@ function publicTask(task) {
 
 function validateConfig(body) {
   const url = String(body.xiaoeUrl || '').trim();
-  const mode = body.mode === 'exam' ? 'exam' : 'exercise';
+  const mode = body.mode === 'exam' ? 'exam' : body.mode === 'book' ? 'book' : 'exercise';
   if (mode === 'exam') {
     if (!/^https:\/\/admin\.xiaoe-tech\.com\/t\/exam\/examination/.test(url)) throw new Error('请输入有效的小鹅通试卷后台地址。');
     if (!url.includes('examDetail') || !url.includes('reviewList')) throw new Error('试卷批阅请使用“批阅列表”地址（考试详情页中的批阅列表，activePan=reviewList）。');
+  } else if (mode === 'book') {
+    if (!/^https:\/\/admin\.xiaoe-tech\.com\/t\/exam\/exercise/.test(url)) throw new Error('请输入有效的小鹅通作业后台地址。');
+    if (!url.includes('exercise_list') || !url.includes('exercise_book_id')) throw new Error('作业本批改请使用作业本列表地址（#/exercise/exercise_list?exercise_book_id=...）。');
   } else {
     if (!/^https:\/\/admin\.xiaoe-tech\.com\/t\/exam\/exercise/.test(url)) throw new Error('请输入有效的小鹅通作业后台地址。');
     if (!url.includes('commit_detail')) throw new Error('第一版请使用“学生作业”提交详情页（commit_detail）地址。');
@@ -84,6 +87,7 @@ function validateConfig(body) {
   return {
     xiaoeUrl: url,
     mode,
+    assignmentName: String(body.assignmentName || '').trim().slice(0, 120),
     rubric: String(body.rubric).trim().slice(0, 12000),
     autoSubmit: true,
     maxStudents: Math.max(1, Math.min(Number(body.maxStudents || 999), 999)),
@@ -249,12 +253,29 @@ async function runTask(task, resuming = false, dryRun = false) {
 }
 
 async function runExerciseTask(task, resuming = false, dryRun = false) {
+  const isBook = task.config.mode === 'book';
   task.status = 'opening_browser'; emit(task, 'opening_browser', { message: '正在启动独立浏览器，请在打开的窗口中扫码登录。' });
-  const adapter = await XiaoeAdapter.open(task.config.xiaoeUrl, emit.bind(null, task));
+  const adapter = await XiaoeAdapter.open(task.config.xiaoeUrl, emit.bind(null, task), { book: isBook });
   try {
-    task.status = 'waiting_login'; emit(task, 'waiting_login', { message: resuming ? '正在重新连接小鹅通作业页。' : '请扫码登录；如出现店铺列表，只需选择作业所在店铺，系统将自动返回原作业页。' });
-    await adapter.waitUntilReady(5 * 60 * 1000);
-    const initial = await adapter.getCommitState();
+    task.status = 'waiting_login';
+    emit(task, 'waiting_login', {
+      message: resuming ? '正在重新连接小鹅通作业页。'
+        : isBook ? '请扫码登录；如出现店铺列表，点作业本所在店铺的“进入店铺”，系统会直接跳到作业本列表。'
+        : '请扫码登录；如出现店铺列表，只需选择作业所在店铺，系统将自动返回原作业页。'
+    });
+    // 作业本模式：先落到 exercise_list，再挑一份作业进入 commit_detail。
+    if (isBook) {
+      const book = await adapter.waitForBook(8 * 60 * 1000);
+      emit(task, 'book_loaded', {
+        message: `已进入作业本「${book.title || '当前作业本'}」：${book.rows.map(row => `${row.name}(未点评${row.unreviewed})`).join('、')}`
+      });
+      const entered = await adapter.enterAssignment(task.config.assignmentName || '');
+      task.assignment = entered.name;
+      task.checkpoint.bookAssignment = entered.name;
+      emit(task, 'assignment_entered', { message: `已进入「${entered.name}」的学生提交列表。` });
+      persistTask(task);
+    }
+    const initial = await adapter.waitUntilReady(5 * 60 * 1000);
     if (resuming && reconcilePendingSubmission(task, initial)) persistTask(task);
     task.assignment = initial.assignment || '当前作业';
     // The relay's chat route can have short cold-start stalls. Configuration is

@@ -1,8 +1,5 @@
-import { spawn } from 'node:child_process';
-import { existsSync } from 'node:fs';
-import { homedir } from 'node:os';
-import { join } from 'node:path';
 import { CDP, evaluate, pageFn, sleep } from './cdp.mjs';
+import { CDP_PORT, launchBrowser, listTargets, resolveBrowser } from './browser.mjs';
 
 // 试卷批阅适配器：面向小鹅通“考试-批阅列表/批阅页”。
 // 页面结构要点（2026-08 实测）：
@@ -14,13 +11,7 @@ import { CDP, evaluate, pageFn, sleep } from './cdp.mjs';
 //    contentDocument 可能不可用；填评语前必须确认 8 个编辑器都就绪，不足则刷新页面重来。
 //  - 提交按钮文本为“提交”，提交成功后自动回到 examDetail 列表页。
 const CDP_PORT = Number(process.env.XIAOE_CDP_PORT || 9223);
-const profile = join(homedir(), '.xiaoe-grader', 'chrome-profile');
-const chromeCandidates = [
-  process.env.CHROME_PATH,
-  'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',
-  'C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe',
-  join(process.env.LOCALAPPDATA || '', 'Google\\Chrome\\Application\\chrome.exe')
-].filter(Boolean);
+
 
 export class XiaoeExamAdapter {
   constructor(cdp, targetUrl, notify) { this.cdp = cdp; this.targetUrl = targetUrl; this.notify = notify; }
@@ -28,11 +19,10 @@ export class XiaoeExamAdapter {
   static async open(url, notify) {
     let page = await findExamPage();
     if (!page) {
-      const chrome = chromeCandidates.find(existsSync);
-      if (!chrome) throw new Error('未找到 Chrome。请安装 Chrome 或设置 CHROME_PATH。');
-      spawn(chrome, [`--remote-debugging-port=${CDP_PORT}`, `--user-data-dir=${profile}`, '--new-window', url], { detached: true, stdio: 'ignore', windowsHide: false }).unref();
+      const browser = resolveBrowser();
+      launchBrowser(url, { browser });
       for (let i = 0; i < 30 && !page; i++) { await sleep(500); page = await findExamPage(); }
-      if (!page) throw new Error('浏览器启动失败，未检测到调试端口。');
+      if (!page) throw new Error(`${browser.label} 启动失败，未检测到调试端口。`);
     }
     const cdp = new CDP(page.webSocketDebuggerUrl); await cdp.connect();
     await cdp.send('Runtime.enable'); await cdp.send('Page.enable');
@@ -264,10 +254,8 @@ export class XiaoeExamAdapter {
 }
 
 async function findExamPage() {
-  try {
-    const pages = await (await fetch(`http://127.0.0.1:${CDP_PORT}/json`)).json();
-    return pages.find(p => p.type === 'page' && /\/t\/exam\/examination/.test(p.url || '')) || pages.find(p => p.type === 'page');
-  } catch { return null; }
+  const pages = await listTargets(CDP_PORT);
+  return pages.find(p => p.type === 'page' && /\/t\/exam\/examination/.test(p.url || '')) || pages.find(p => p.type === 'page') || null;
 }
 
 function isTargetExamList(current, target) {

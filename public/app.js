@@ -36,7 +36,7 @@ $('#task-form').addEventListener('submit', async event => {
   // Edge, and the in-app browser. The extension remains optional and is not
   // allowed to strand a task in waiting_extension.
   const execution = 'server';
-  const payload = { xiaoeUrl: f.get('xiaoeUrl'), rubric: f.get('rubric'), autoSubmit: f.get('autoSubmit') === 'on', maxStudents: Number(f.get('maxStudents')), execution, mode: f.get('mode'), model: { baseUrl: f.get('baseUrl'), model: f.get('model'), temperature: Number(f.get('temperature')) } };
+  const payload = { xiaoeUrl: f.get('xiaoeUrl'), rubric: f.get('rubric'), autoSubmit: f.get('autoSubmit') === 'on', maxStudents: Number(f.get('maxStudents')), execution, mode: f.get('mode'), assignmentName: f.get('assignmentName') || '', model: { baseUrl: f.get('baseUrl'), model: f.get('model'), temperature: Number(f.get('temperature')) } };
   $('#form-error').textContent = '';
   try {
     const response = await fetch('/api/tasks', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
@@ -46,22 +46,27 @@ $('#task-form').addEventListener('submit', async event => {
   } catch (error) { $('#form-error').textContent = error.message; }
 });
 
-// 作业/试卷模式切换：更新地址、批改要求与授权文案的示例。
+// 作业/作业本/试卷模式切换：更新地址、批改要求与授权文案的示例。
 document.querySelectorAll('input[name="mode"]').forEach(radio => radio.addEventListener('change', () => {
-  const exam = document.querySelector('input[name="mode"]:checked')?.value === 'exam';
+  const mode = document.querySelector('input[name="mode"]:checked')?.value || 'exercise';
   const urlInput = document.querySelector('input[name="xiaoeUrl"]');
   const rubric = document.querySelector('textarea[name="rubric"]');
-  urlInput.placeholder = exam
+  urlInput.placeholder = mode === 'exam'
     ? 'https://admin.xiaoe-tech.com/t/exam/examination#/examIndex/examDetail?resource_id=...&activePan=reviewList&tab_type=1&audit_flag=1'
-    : 'https://admin.xiaoe-tech.com/t/exam/exercise#/exercise/commit_detail?...';
-  rubric.placeholder = exam
+    : mode === 'book'
+      ? 'https://admin.xiaoe-tech.com/t/exam/exercise#/exercise/exercise_list?exercise_book_id=...'
+      : 'https://admin.xiaoe-tech.com/t/exam/exercise#/exercise/commit_detail?...';
+  rubric.placeholder = mode === 'exam'
     ? '例如：评分档位——未作答 0 分；写了但完全不对 2 分；意思差不多但要点缺失 3 分；整体意思接近 5 分。每道问答题满分 5 分，评语简短具体。'
     : '例如：这是 Linux 运维作业。重点核对命令是否正确、配置是否完整、是否有验证结果。按优秀、良好、合格评价；发现错误请指出具体题号或步骤。评语控制在 80 字内。';
-  $('#url-label').childNodes[0].textContent = exam ? '小鹅通试卷批阅列表地址' : '小鹅通作业地址';
-  $('#consent-text').textContent = exam ? '我确认已获得试卷批改权限，并授权系统自动提交评分与评语。' : '我确认已获得作业批改权限，并授权系统自动提交文字点评。';
-  $('#advanced-tip').textContent = exam
+  $('#url-label').childNodes[0].textContent = mode === 'exam' ? '小鹅通试卷批阅列表地址' : mode === 'book' ? '小鹅通作业本列表地址' : '小鹅通作业地址';
+  $('#assignment-name-label').classList.toggle('hidden', mode !== 'book');
+  $('#consent-text').textContent = mode === 'exam' ? '我确认已获得试卷批改权限，并授权系统自动提交评分与评语。' : '我确认已获得作业批改权限，并授权系统自动提交文字点评。';
+  $('#advanced-tip').textContent = mode === 'exam'
     ? '机构版本的密钥只保存在服务端。试卷模式会逐题读取学生回答、生成评分与评语并自动填写提交；无法核验内容的作答（如图片/音频）会标记为需复核。'
-    : '机构版本的密钥只保存在服务端，老师界面不会显示。图片作业需要支持视觉输入的模型；纯文本模型会如实提示补交文字材料。';
+    : mode === 'book'
+      ? '机构版本的密钥只保存在服务端。作业本模式会先读取作业本内各次作业的未点评数，自动进入未点评最多的一份（或你指定的作业名称），再按作业点评流程逐个批改。'
+      : '机构版本的密钥只保存在服务端，老师界面不会显示。图片作业需要支持视觉输入的模型；纯文本模型会如实提示补交文字材料。';
 }));
 $('#pause').addEventListener('click', async () => { if (activeTask) await fetch(`/api/tasks/${activeTask.id}/pause`, { method: 'POST' }); });
 $('#recover').addEventListener('click', async () => {

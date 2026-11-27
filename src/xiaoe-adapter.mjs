@@ -1,28 +1,30 @@
-import { spawn } from 'node:child_process';
-import { existsSync } from 'node:fs';
-import { homedir } from 'node:os';
-import { join } from 'node:path';
 import { CDP, evaluate, pageFn, sleep } from './cdp.mjs';
+import { CDP_PORT, launchBrowser, listTargets, resolveBrowser } from './browser.mjs';
 
-const CDP_PORT = Number(process.env.XIAOE_CDP_PORT || 9223);
-const profile = join(homedir(), '.xiaoe-grader', 'chrome-profile');
-const chromeCandidates = [
-  process.env.CHROME_PATH,
-  'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',
-  'C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe',
-  join(process.env.LOCALAPPDATA || '', 'Google\\Chrome\\Application\\chrome.exe')
-].filter(Boolean);
+// 从作业本行里挑一份要批的作业：指定名称优先，否则取未点评人数最多的。
+// 抽成纯函数，便于测试；行结构来自 exercise_list 表格：作业名称/更新时间/已提交比/未点评/状态。
+export function pickBookAssignment(rows = [], wantedName = '') {
+  const list = Array.isArray(rows) ? rows : [];
+  const target = String(wantedName || '').trim();
+  if (target) {
+    const exact = list.find(row => String(row.name || '').trim() === target);
+    const partial = exact || list.find(row => String(row.name || '').includes(target));
+    return partial ? { ok: true, name: partial.name, row: partial } : { ok: false, reason: `作业本里没有找到「${target}」`, candidates: list.map(row => row.name) };
+  }
+  const pending = list.filter(row => Number(row.unreviewed) > 0).sort((a, b) => Number(b.unreviewed) - Number(a.unreviewed));
+  if (!pending.length) return { ok: false, reason: '作业本里没有未点评的作业', candidates: list.map(row => row.name) };
+  return { ok: true, name: pending[0].name, row: pending[0] };
+}
 
 export class XiaoeAdapter {
   constructor(cdp, targetUrl, notify) { this.cdp = cdp; this.targetUrl = targetUrl; this.notify = notify; }
-  static async open(url, notify) {
+  static async open(url, notify, { book = false } = {}) {
     let page = await findExercisePage();
     if (!page) {
-      const chrome = chromeCandidates.find(existsSync);
-      if (!chrome) throw new Error('未找到 Chrome。请安装 Chrome 或设置 CHROME_PATH。');
-      spawn(chrome, [`--remote-debugging-port=${CDP_PORT}`, `--user-data-dir=${profile}`, '--new-window', url], { detached: true, stdio: 'ignore', windowsHide: false }).unref();
+      const browser = resolveBrowser();
+      launchBrowser(url, { browser });
       for (let i = 0; i < 30 && !page; i++) { await sleep(500); page = await findExercisePage(); }
-      if (!page) throw new Error('浏览器启动失败，未检测到调试端口。');
+      if (!page) throw new Error(`${browser.label} 启动失败，未检测到调试端口。`);
     }
     const cdp = new CDP(page.webSocketDebuggerUrl); await cdp.connect();
     await cdp.send('Runtime.enable'); await cdp.send('Page.enable');
@@ -31,8 +33,86 @@ export class XiaoeAdapter {
     const href = await evaluate(cdp, 'location.href');
     // 新任务必须从用户提供的提交列表开始。不能把上次失败遗留的 exercise_check
     // 误当成任务入口，否则会使统计与首位学生失去一致性。
-    if (!isTargetCommitDetail(href, url)) await cdp.send('Page.navigate', { url });
+    // 作业本模式从 exercise_list 进入，不能要求 commit_detail。
+    const onTarget = book ? href.includes('exercise_list') : isTargetCommitDetail(href, url);
+    if (!onTarget) await cdp.send('Page.navigate', { url });
     return adapter;
+  }
+
+  // ---- 作业本列表（exercise_list?exercise_book_id=...） ----
+  async getBookRows() {
+    return evaluate(this.cdp, pageFn(() => {
+      const clean = value => (value || '').replace(/\s+/g, ' ').trim();
+      const rows = Array.from(document.querySelectorAll('tr'))
+        .filter(tr => tr.children.length >= 5)
+        .map(tr => {
+          const cells = Array.from(tr.children).map(td => clean(td.innerText || td.textContent));
+          return { name: cells[0], updatedAt: cells[1], submitted: cells[2], unreviewed: Number(cells[3]) || 0, status: cells[4] };
+        })
+        .filter(row => row.name && row.name !== '作业名称');
+      const title = (document.body.innerText || '').match(/作业本：\s*([^\n]+)/)?.[1]?.trim() || null;
+      return { href: location.href, title, rows, unreviewedTotal: rows.reduce((sum, row) => sum + row.unreviewed, 0) };
+    }));
+  }
+
+  async waitForBook(timeoutMs = 60000) {
+    const started = Date.now();
+    let notified = false;
+    while (Date.now() - started < timeoutMs) {
+      const rows = await this.getBookRows().catch(() => null);
+      if (rows?.rows?.length) return rows;
+      const location = await this.getLocationState().catch(() => ({ stage: 'loading' }));
+      if (!notified && (location.stage === 'login' || location.stage === 'choose_shop')) {
+        notified = true;
+        this.notify?.(location.stage === 'login' ? 'login_required' : 'choose_shop', {
+          message: location.stage === 'login' ? '请扫码登录小鹅通。' : '请选择作业本所在店铺（点卡片上的“进入店铺”），系统会自动返回本页。'
+        });
+      }
+      // 登录会丢失 hash 深链接，回到后台首页后按原地址重新导航。
+      if (location.stage === 'admin_ready' && !/exercise_list/.test(location.href)) {
+        await this.navigateToAssignment();
+      }
+      await sleep(1500);
+    }
+    throw new Error('等待作业本列表加载超时。请确认已扫码登录并进入店铺。');
+  }
+
+  async enterAssignment(name = '') {
+    // 先按行数据确认要批哪一份，避免在错误行上点“学生作业”。
+    const book = await this.getBookRows();
+    const picked = pickBookAssignment(book.rows, name);
+    if (!picked.ok) throw new Error(picked.reason);
+    const result = await evaluate(this.cdp, pageFn((target, expected) => {
+      const clean = value => (value || '').replace(/\s+/g, ' ').trim();
+      const rows = Array.from(document.querySelectorAll('tr')).filter(tr => tr.children.length >= 5)
+        .filter(tr => clean(tr.children[0].innerText) !== '作业名称');
+      const row = rows.find(tr => clean(tr.children[0].innerText) === expected)
+        || (target ? rows.find(tr => clean(tr.children[0].innerText).includes(target)) : null);
+      if (!row) return { ok: false, reason: `作业本里没有找到「${expected || target}」` };
+      const link = Array.from(row.querySelectorAll('a,span,div,button'))
+        .find(el => clean(el.innerText) === '学生作业' && el.getBoundingClientRect().width > 0);
+      if (!link) return { ok: false, reason: '该行没有可点击的“学生作业”入口' };
+      const name = clean(row.children[0].innerText);
+      link.scrollIntoView({ block: 'center' });
+      ['mousedown', 'mouseup', 'click'].forEach(type => link.dispatchEvent(new MouseEvent(type, { bubbles: true })));
+      return { ok: true, name };
+    }, name, picked.name));
+    if (!result?.ok) throw new Error(result?.reason || '无法进入作业');
+    const started = Date.now();
+    while (Date.now() - started < 30000) {
+      const href = await evaluate(this.cdp, 'location.href');
+      if (href.includes('/commit_detail')) {
+        // URL 先变，Vue 的提交列表随后才渲染；必须等到“未点评(N)”出现再返回，
+        // 否则调用方会把 unreviewed=null 误判成没有学生。
+        const state = await this.getCommitState().catch(() => null);
+        if (state?.unreviewed !== null && state?.tabs?.length) {
+          this.commitUrl = href;
+          return { ...result, name: result.name, initialState: state };
+        }
+      }
+      await sleep(400);
+    }
+    throw new Error(`已点击「${picked.name}」的学生作业，但提交列表未加载完成。`);
   }
   close() { this.cdp.close(); }
   async waitUntilReady(timeoutMs) {
@@ -66,12 +146,14 @@ export class XiaoeAdapter {
       if (/chooseShop|选择店铺|店铺列表/i.test(`${href}\n${text}`)) return { stage: 'choose_shop', href };
       if (/LoginCard|login_wechat|扫码登录|微信登录/i.test(`${href}\n${text}`)) return { stage: 'login', href };
       if (href.includes('/exercise/commit_detail') || href.includes('/exercise_check')) return { stage: 'assignment', href };
+      if (href.includes('/exercise/exercise_list')) return { stage: 'book', href };
       if (href.includes('admin.xiaoe-tech.com/t/')) return { stage: 'admin_ready', href };
       return { stage: 'loading', href };
     }));
   }
   async navigateToAssignment() {
-    await this.cdp.send('Page.navigate', { url: this.targetUrl });
+    // 作业本模式下必须回到已进入的作业提交列表，而不是作业本列表本身。
+    await this.cdp.send('Page.navigate', { url: this.commitUrl || this.targetUrl });
   }
   async getAnyState() {
     const href = await evaluate(this.cdp, 'location.href');
@@ -204,10 +286,8 @@ export class XiaoeAdapter {
 }
 
 async function findExercisePage() {
-  try {
-    const pages = await (await fetch(`http://127.0.0.1:${CDP_PORT}/json`)).json();
-    return pages.find(p => p.type === 'page' && p.url?.includes('/t/exam/exercise')) || pages.find(p => p.type === 'page');
-  } catch { return null; }
+  const pages = await listTargets(CDP_PORT);
+  return pages.find(p => p.type === 'page' && p.url?.includes('/t/exam/exercise')) || pages.find(p => p.type === 'page') || null;
 }
 
 function isTargetCommitDetail(current, target) {
